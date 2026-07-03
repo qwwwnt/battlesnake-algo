@@ -57,6 +57,21 @@ class LogicTests(unittest.TestCase):
         move = choose_move(make_state(you, food=[(6, 5)]))
         self.assertEqual(move, "right")
 
+    def test_avoids_equal_length_contested_food(self):
+        you = make_snake("you", [(5, 5), (5, 4), (5, 3)], health=80)
+        enemy = make_snake("enemy", [(7, 5), (8, 5), (9, 5)])
+        move = choose_move(make_state(you, enemies=[enemy], food=[(6, 5)]))
+        self.assertNotEqual(move, "right")
+
+    def test_does_not_enter_tiny_pocket(self):
+        you = make_snake("you", [(1, 1), (1, 0), (0, 0), (0, 1)])
+        blockers = [
+            make_snake("a", [(3, 1), (3, 0), (2, 0)]),
+            make_snake("b", [(1, 3), (0, 3), (0, 2)]),
+        ]
+        move = choose_move(make_state(you, enemies=blockers, food=[(5, 5)], width=7, height=7))
+        self.assertIn(move, {"right", "up"})
+
 
 if __name__ == "__main__":
     unittest.main()

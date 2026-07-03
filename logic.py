@@ -32,6 +32,7 @@ HUNGRY_HEALTH = 60
 STARVING_HEALTH = 30
 TACTICAL_DEATH_PENALTY = 16_000
 MAX_TACTICAL_COMBOS = 96
+MAX_FOOD_RACE_PENALTY = 140
 
 
 def get_info() -> Dict[str, str]:
@@ -42,7 +43,7 @@ def get_info() -> Dict[str, str]:
         "color": "#6434eb",
         "head": "smart-caterpillar",
         "tail": "weight",
-        "version": "0.3.0-local",
+        "version": "0.4.0-local",
     }
 
 
@@ -62,6 +63,8 @@ def choose_move_heuristic(game_state: Dict) -> str:
     my_body = _body_points(you)
     my_length: int = _snake_length(you)
     health: int = you["health"]
+    enemy_lengths = [_snake_length(snake) for snake in board["snakes"] if snake["id"] != you["id"]]
+    max_enemy_length = max(enemy_lengths) if enemy_lengths else 0
 
     foods = [(f["x"], f["y"]) for f in board.get("food", [])]
     hazards = {(h["x"], h["y"]) for h in board.get("hazards", [])}
@@ -100,7 +103,18 @@ def choose_move_heuristic(game_state: Dict) -> str:
         if nxt in attack:
             score += 120
 
-        score += _food_score(nxt, foods, board["snakes"], you["id"], blocked_after, width, height, health)
+        score += _food_score(
+            nxt,
+            foods,
+            board["snakes"],
+            you["id"],
+            blocked_after,
+            width,
+            height,
+            health,
+            my_length,
+            max_enemy_length,
+        )
         score += _tail_score(nxt, my_body, blocked_after, width, height, health)
         score += _future_mobility_score(nxt, blocked_after, width, height)
         score += _position_score(nxt, width, height)
@@ -173,7 +187,13 @@ def _attack_cells(snakes: List[Dict], my_id: str, my_length: int) -> Set[Point]:
     return attack
 
 
-def _flood_fill(start: Point, occupied: Set[Point], width: int, height: int) -> int:
+def _flood_fill(
+    start: Point,
+    occupied: Set[Point],
+    width: int,
+    height: int,
+    limit: Optional[int] = None,
+) -> int:
     """Count open cells reachable from ``start``."""
     seen: Set[Point] = {start}
     stack: List[Point] = [start]
@@ -181,6 +201,8 @@ def _flood_fill(start: Point, occupied: Set[Point], width: int, height: int) -> 
     while stack:
         x, y = stack.pop()
         count += 1
+        if limit is not None and count >= limit:
+            return count
         for dx, dy in DIRECTIONS.values():
             nbr = (x + dx, y + dy)
             if nbr in seen:
@@ -203,6 +225,8 @@ def _food_score(
     width: int,
     height: int,
     health: int,
+    my_length: int,
+    max_enemy_length: int,
 ) -> float:
     if not foods:
         return 0.0
@@ -213,24 +237,57 @@ def _food_score(
         if dist is None:
             continue
 
-        enemy_dist = _closest_enemy_head_distance(food, snakes, my_id)
-        contested_penalty = 0
-        if enemy_dist is not None and enemy_dist < dist:
-            contested_penalty = 30
+        my_total_dist = dist + 1
+        contested_penalty = _food_race_penalty(food, my_total_dist, snakes, my_id, my_length)
 
         if health <= STARVING_HEALTH:
             weight = 170
             distance_cost = 16
+            contest_scale = 0.35
         elif health <= HUNGRY_HEALTH:
             weight = 95
             distance_cost = 10
+            contest_scale = 0.6
         else:
-            weight = 22
+            length_deficit = max(0, max_enemy_length - my_length)
+            weight = 22 + min(42, length_deficit * 8)
             distance_cost = 4
+            contest_scale = 1.0
 
-        score += max(0.0, weight - dist * distance_cost - contested_penalty)
+        score += max(0.0, weight - dist * distance_cost - contested_penalty * contest_scale)
+        if health > HUNGRY_HEALTH and max_enemy_length > my_length and contested_penalty == 0:
+            score += max(0.0, (max_enemy_length - my_length) * 5 - dist * 2)
+        if dist == 0 and health > STARVING_HEALTH:
+            score -= contested_penalty * 0.45
 
     return score
+
+
+def _food_race_penalty(
+    food: Point,
+    my_total_dist: int,
+    snakes: List[Dict],
+    my_id: str,
+    my_length: int,
+) -> float:
+    """Penalty for food another snake can reach as fast as us."""
+    penalty = 0.0
+    for snake in snakes:
+        if snake["id"] == my_id:
+            continue
+
+        enemy_dist = _manhattan(_snake_head(snake), food)
+        enemy_length = _snake_length(snake)
+        enemy_is_dangerous = enemy_length >= my_length
+
+        if enemy_dist < my_total_dist:
+            penalty += 55 if enemy_is_dangerous else 18
+        elif enemy_dist == my_total_dist:
+            penalty += 90 if enemy_is_dangerous else 30
+        elif enemy_dist == my_total_dist + 1 and enemy_length > my_length:
+            penalty += 18
+
+    return min(MAX_FOOD_RACE_PENALTY, penalty)
 
 
 def _tail_score(
@@ -264,7 +321,7 @@ def _future_mobility_score(start: Point, occupied: Set[Point], width: int, heigh
     if open_neighbors == 0:
         return -400.0
     if open_neighbors == 1:
-        return -120.0
+        return -180.0
     return open_neighbors * 18.0
 
 
@@ -292,9 +349,11 @@ def _enemy_pressure(point: Point, snakes: List[Dict], my_id: str, my_length: int
 
         if enemy_length >= my_length:
             if dist == 1:
-                pressure += 300
+                pressure += 360 + max(0, enemy_length - my_length) * 18
             elif dist == 2:
-                pressure += 40
+                pressure += 55 + max(0, enemy_length - my_length) * 7
+            elif dist == 3 and enemy_length > my_length:
+                pressure += 16
         else:
             if dist == 1:
                 pressure -= 60
@@ -475,9 +534,9 @@ def _tactical_risk_score(
     if min_escape_count == 0:
         risk += 2_400
     elif min_escape_count == 1:
-        risk += 450
+        risk += 700
     if avg_escape_count < 1.5:
-        risk += 260
+        risk += 340
 
     if min_escape_area < my_length + 2:
         risk += (my_length + 2 - min_escape_area) * 120
@@ -552,12 +611,10 @@ def _escape_options(
         count += 1
         escape_moves.append(nxt)
 
-    if 0 < count <= 2:
-        for move in escape_moves:
-            area = _flood_fill(move, next_occupied, width, height)
-            best_area = max(best_area, area)
-    elif count:
-        best_area = width * height
+    area_limit = my_length + 2
+    for move in escape_moves:
+        area = _flood_fill(move, next_occupied, width, height, limit=area_limit)
+        best_area = max(best_area, area)
 
     return count, best_area
 
