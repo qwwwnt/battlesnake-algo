@@ -13,6 +13,7 @@ Game-state schema reference: https://docs.battlesnake.com/api
 """
 
 from collections import deque
+from itertools import product
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 Point = Tuple[int, int]
@@ -29,6 +30,8 @@ LOW_SPACE_PENALTY = 500
 HAZARD_PENALTY = 140
 HUNGRY_HEALTH = 60
 STARVING_HEALTH = 30
+TACTICAL_DEATH_PENALTY = 16_000
+MAX_TACTICAL_COMBOS = 96
 
 
 def get_info() -> Dict[str, str]:
@@ -39,7 +42,7 @@ def get_info() -> Dict[str, str]:
         "color": "#6434eb",
         "head": "smart-caterpillar",
         "tail": "weight",
-        "version": "0.2.0-local",
+        "version": "0.3.0-local",
     }
 
 
@@ -81,6 +84,7 @@ def choose_move_heuristic(game_state: Dict) -> str:
         blocked_after = set(occupied)
         if ate_food and my_body:
             blocked_after.add(my_body[-1])
+        my_next_body = _advance_body(my_body, nxt, ate_food)
 
         space = _flood_fill(nxt, blocked_after, width, height)
         score = float(space) * 3.0
@@ -100,7 +104,9 @@ def choose_move_heuristic(game_state: Dict) -> str:
         score += _tail_score(nxt, my_body, blocked_after, width, height, health)
         score += _future_mobility_score(nxt, blocked_after, width, height)
         score += _position_score(nxt, width, height)
+        score += _territory_score(nxt, board["snakes"], you["id"], len(my_next_body), blocked_after, width, height)
         score -= _enemy_pressure(nxt, board["snakes"], you["id"], my_length)
+        score -= _tactical_risk_score(nxt, my_next_body, game_state, foods, width, height)
 
         if nxt in hazards:
             score -= HAZARD_PENALTY
@@ -295,6 +301,267 @@ def _enemy_pressure(point: Point, snakes: List[Dict], my_id: str, my_length: int
     return pressure
 
 
+def _territory_score(
+    start: Point,
+    snakes: List[Dict],
+    my_id: str,
+    my_length: int,
+    occupied: Set[Point],
+    width: int,
+    height: int,
+) -> float:
+    """Estimate how much board territory is closer to us than to opponents."""
+    sources: List[Tuple[str, Point, int]] = [("you", start, my_length)]
+    enemy_lengths: List[int] = []
+
+    for snake in snakes:
+        if snake["id"] == my_id:
+            continue
+        head = (snake["head"]["x"], snake["head"]["y"])
+        length = _snake_length(snake)
+        sources.append((snake["id"], head, length))
+        enemy_lengths.append(length)
+
+    if not enemy_lengths:
+        return 0.0
+
+    owner: Dict[Point, Optional[str]] = {}
+    distance: Dict[Point, int] = {}
+    queue = deque()
+
+    for source_id, point, _length in sources:
+        if not _in_bounds(point, width, height):
+            continue
+        owner[point] = source_id
+        distance[point] = 0
+        queue.append((point, source_id, 0))
+
+    source_points = {point for _source_id, point, _length in sources}
+
+    while queue:
+        point, source_id, dist = queue.popleft()
+        for dx, dy in DIRECTIONS.values():
+            nbr = (point[0] + dx, point[1] + dy)
+            if not _in_bounds(nbr, width, height):
+                continue
+            if nbr in occupied and nbr not in source_points:
+                continue
+
+            next_dist = dist + 1
+            if nbr not in distance:
+                distance[nbr] = next_dist
+                owner[nbr] = source_id
+                queue.append((nbr, source_id, next_dist))
+            elif distance[nbr] == next_dist and owner[nbr] != source_id:
+                owner[nbr] = None
+
+    mine = 0
+    enemy = 0
+    tied = 0
+    for cell_owner in owner.values():
+        if cell_owner == "you":
+            mine += 1
+        elif cell_owner is None:
+            tied += 1
+        else:
+            enemy += 1
+
+    score = mine * 1.8 - enemy * 0.35 - tied * 0.15
+    if my_length > max(enemy_lengths):
+        score += tied * 0.25
+    return score
+
+
+def _tactical_risk_score(
+    start: Point,
+    my_next_body: List[Point],
+    game_state: Dict,
+    foods: List[Point],
+    width: int,
+    height: int,
+) -> float:
+    """Score one simultaneous enemy move ahead.
+
+    This deliberately stays shallow. The goal is to spot immediate head-to-head
+    losses and moves that leave us with no escape after likely enemy responses.
+    """
+    board = game_state["board"]
+    you = game_state["you"]
+    my_id = you["id"]
+    my_length = len(my_next_body)
+    food_set = set(foods)
+    current_occupied = _occupied_cells(board["snakes"], foods, my_id)
+
+    enemy_options = []
+    for snake in board["snakes"]:
+        if snake["id"] == my_id:
+            continue
+        options = _legal_enemy_options(snake, current_occupied, food_set, width, height)
+        if options:
+            enemy_options.append((snake, options))
+
+    if not enemy_options:
+        return 0.0
+
+    combo_count = 1
+    for _snake, options in enemy_options:
+        combo_count *= len(options)
+    if combo_count > MAX_TACTICAL_COMBOS:
+        enemy_options = sorted(enemy_options, key=lambda item: _manhattan(start, _snake_head(item[0])))[:3]
+
+    deaths = 0
+    total = 0
+    min_escape_count = 4
+    escape_count_sum = 0
+    min_escape_area = width * height
+
+    option_lists = [options for _snake, options in enemy_options]
+    for combo in product(*option_lists):
+        total += 1
+        dead = False
+        enemy_bodies_after: List[List[Point]] = []
+
+        for (snake, _options), enemy_head in zip(enemy_options, combo):
+            enemy_body = _advance_body(_body_points(snake), enemy_head, enemy_head in food_set)
+            enemy_length = len(enemy_body)
+
+            if enemy_head == start:
+                if enemy_length >= my_length:
+                    dead = True
+                    break
+                continue
+
+            enemy_bodies_after.append(enemy_body)
+
+        if not dead:
+            for enemy_body in enemy_bodies_after:
+                if start in enemy_body[1:]:
+                    dead = True
+                    break
+
+        if dead:
+            deaths += 1
+            continue
+
+        occupied_after = set(my_next_body[1:])
+        enemy_heads_after: List[Tuple[Point, int]] = []
+        for enemy_body in enemy_bodies_after:
+            occupied_after.update(enemy_body)
+            enemy_heads_after.append((enemy_body[0], len(enemy_body)))
+
+        escape_count, best_area = _escape_options(
+            start,
+            my_next_body,
+            enemy_heads_after,
+            occupied_after,
+            width,
+            height,
+        )
+        min_escape_count = min(min_escape_count, escape_count)
+        escape_count_sum += escape_count
+        min_escape_area = min(min_escape_area, best_area)
+
+    if total == 0:
+        return 0.0
+
+    death_ratio = deaths / total
+    risk = death_ratio * TACTICAL_DEATH_PENALTY
+
+    surviving = total - deaths
+    if surviving == 0:
+        return risk + 5_000
+
+    avg_escape_count = escape_count_sum / surviving
+    if min_escape_count == 0:
+        risk += 2_400
+    elif min_escape_count == 1:
+        risk += 450
+    if avg_escape_count < 1.5:
+        risk += 260
+
+    if min_escape_area < my_length + 2:
+        risk += (my_length + 2 - min_escape_area) * 120
+
+    return risk
+
+
+def _legal_enemy_options(
+    snake: Dict,
+    occupied: Set[Point],
+    foods: Set[Point],
+    width: int,
+    height: int,
+) -> List[Point]:
+    head = _snake_head(snake)
+    options: List[Point] = []
+    for dx, dy in DIRECTIONS.values():
+        nxt = (head[0] + dx, head[1] + dy)
+        if not _in_bounds(nxt, width, height):
+            continue
+        if nxt in occupied:
+            continue
+        options.append(nxt)
+
+    if not options:
+        return []
+
+    # Prefer realistic moves when limiting the tactical search later.
+    options.sort(key=lambda point: _enemy_option_priority(point, foods), reverse=True)
+    return options
+
+
+def _enemy_option_priority(point: Point, foods: Set[Point]) -> int:
+    if point in foods:
+        return 3
+    if any(_manhattan(point, food) <= 1 for food in foods):
+        return 2
+    return 1
+
+
+def _escape_options(
+    head: Point,
+    my_body: List[Point],
+    enemy_heads: List[Tuple[Point, int]],
+    occupied: Set[Point],
+    width: int,
+    height: int,
+) -> Tuple[int, int]:
+    count = 0
+    best_area = 0
+    my_length = len(my_body)
+    danger = set()
+    for enemy_head, enemy_length in enemy_heads:
+        if enemy_length < my_length:
+            continue
+        for dx, dy in DIRECTIONS.values():
+            danger.add((enemy_head[0] + dx, enemy_head[1] + dy))
+
+    next_occupied = set(occupied)
+    if my_body:
+        next_occupied.discard(my_body[-1])
+
+    escape_moves: List[Point] = []
+    for dx, dy in DIRECTIONS.values():
+        nxt = (head[0] + dx, head[1] + dy)
+        if not _in_bounds(nxt, width, height):
+            continue
+        if nxt in next_occupied:
+            continue
+        if nxt in danger:
+            continue
+        count += 1
+        escape_moves.append(nxt)
+
+    if 0 < count <= 2:
+        for move in escape_moves:
+            area = _flood_fill(move, next_occupied, width, height)
+            best_area = max(best_area, area)
+    elif count:
+        best_area = width * height
+
+    return count, best_area
+
+
 def _bfs_distance(
     start: Point,
     targets: Set[Point],
@@ -338,6 +605,16 @@ def _closest_enemy_head_distance(point: Point, snakes: List[Dict], my_id: str) -
 
 def _body_points(snake: Dict) -> List[Point]:
     return [(seg["x"], seg["y"]) for seg in snake.get("body", [])]
+
+
+def _advance_body(body: List[Point], next_head: Point, ate_food: bool) -> List[Point]:
+    if ate_food:
+        return [next_head] + body
+    return [next_head] + body[:-1]
+
+
+def _snake_head(snake: Dict) -> Point:
+    return (snake["head"]["x"], snake["head"]["y"])
 
 
 def _snake_length(snake: Dict) -> int:
